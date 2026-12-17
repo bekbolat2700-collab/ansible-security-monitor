@@ -80,3 +80,84 @@
           ansible.builtin.assert:
             that: "'Lockout protection' in ansible_failed_result.msg"
             quiet: true
+
+    # ---- Competing sshd drop-ins: what the server actually applies ----
+    - name: Case B - a LATER drop-in (50-cloud-init.conf) tries to enable passwords
+      block:
+        - name: Create 50-cloud-init.conf with PasswordAuthentication yes
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/50-cloud-init.conf
+            content: "PasswordAuthentication yes\n"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Read what sshd actually applies
+          ansible.builtin.command: /usr/sbin/sshd -T
+          register: hardening_verify_late
+          changed_when: false
+
+        - name: Show expected vs effective (case B)
+          ansible.builtin.debug:
+            msg:
+              - "case B: later drop-in 50-cloud-init.conf sets PasswordAuthentication yes"
+              - "expected: passwordauthentication no"
+              - "effective: {{ hardening_verify_late.stdout_lines | select('match', '^passwordauthentication ') | list | first }}"
+
+        - name: Assert the hardening value still wins
+          ansible.builtin.assert:
+            that: "'passwordauthentication no' in hardening_verify_late.stdout_lines"
+            quiet: true
+      always:
+        - name: Remove 50-cloud-init.conf
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+            state: absent
+
+    - name: Case A - an EARLIER drop-in (00-evil.conf) tries to enable passwords
+      block:
+        - name: Create 00-evil.conf with PasswordAuthentication yes
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/00-evil.conf
+            content: "PasswordAuthentication yes\n"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Read what sshd actually applies
+          ansible.builtin.command: /usr/sbin/sshd -T
+          register: hardening_verify_early
+          changed_when: false
+
+        - name: Show expected vs effective (case A)
+          ansible.builtin.debug:
+            msg:
+              - "case A: earlier drop-in 00-evil.conf sets PasswordAuthentication yes"
+              - "expected by the role: passwordauthentication no"
+              - "effective: {{ hardening_verify_early.stdout_lines | select('match', '^passwordauthentication ') | list | first }}"
+
+        - name: Assert the override is real (first value wins)
+          ansible.builtin.assert:
+            that: "'passwordauthentication yes' in hardening_verify_early.stdout_lines"
+            quiet: true
+
+        - name: Re-run the SSH part of the role (must fail, not stay silent)
+          ansible.builtin.include_role:
+            name: hardening
+            tasks_from: ssh.yml
+          vars:
+            hardening_ssh_admin_user: molecule
+
+        - name: Fail if the role did not notice the override
+          ansible.builtin.fail:
+            msg: The role did not detect the overriding drop-in
+      rescue:
+        - name: Check that the role refused because of the override
+          ansible.builtin.assert:
+            that: "'differs from the requested values' in ansible_failed_result.msg"
+            quiet: true
+      always:
+        - name: Remove 00-evil.conf
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/00-evil.conf
+            state: absent
